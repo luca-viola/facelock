@@ -513,7 +513,7 @@ class ApproveTest(unittest.TestCase):
             phone.approve(self.phone, True, lambda event, **fields: None, timeout_s=1)
         (topic, text, keep), = relays[0].published
         self.assertEqual(topic, self.phone["topic"] + "-ask")
-        self.assertFalse(keep)
+        self.assertTrue(keep)
         request = relay.unseal(webpush.unb64url(self.phone["key"]), topic, text)
         self.assertEqual(request, self.pushed[0])
 

@@ -283,11 +283,11 @@ def approve(phone, number_match, emit, timeout_s=APPROVE_TIMEOUT_S):
 
     def ask():
         push(phone, payload)
-        # Also straight to the page if it's open: iOS shows no notification for an app in the
-        # foreground, and doesn't always pass the push on to it. Not stored, and only a help.
+        # Also on the relay, kept there, so the page finds it when opened even if the
+        # notification never came or opened the wrong thing. Sealed, and expires in a minute.
         ask_topic = asking_topic(phone["topic"])
         try:
-            relay.publish(ask_topic, seal(key, ask_topic, payload), keep=False)
+            relay.publish(ask_topic, seal(key, ask_topic, payload))
         except Exception as error:
             log.info("Couldn't post the request for an open page: %s", error)
         emit("unlock_step", step="phone", number=shown)

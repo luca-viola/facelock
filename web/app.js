@@ -294,6 +294,7 @@ function showApproval(request) {
         status('That request has expired. Try unlocking again.', true);
         return;
     }
+    shownNonce = request.nonce;
     show('approve');
     status('');
     $('approve-title').textContent = `Unlock ${request.name || computer.name}?`;
@@ -307,6 +308,7 @@ function showApproval(request) {
             const value = await answer(request, computer, pick);
             status('Sending…');
             await send(request, computer, value);
+            markDone(request);
             takePending();
             status('Approved. Your computer is unlocking.');
             numbers.hidden = true;
@@ -340,6 +342,7 @@ function showApproval(request) {
     $('deny-button').onclick = async () => {
         try {
             await send(request, computer, {nonce: request.nonce, deny: true});
+            markDone(request);
             takePending();
             status('Declined. The computer stays locked.');
         } catch (error) {
@@ -353,6 +356,7 @@ function showApproval(request) {
 // --- The paired computers --- //
 
 function showHome() {
+    shownNonce = null;
     show('home');
     const computers = loadComputers();
     const list = $('computers');
@@ -382,7 +386,7 @@ function showHome() {
 
 // --- Diagnostics: which page version this is, and whether the phone can keep a passkey. --- //
 
-const PAGE_VERSION = 12;
+const PAGE_VERSION = 13;
 
 async function diagnose() {
     let platform = 'unknown';
@@ -416,51 +420,105 @@ async function takePending() {
     }
 }
 
-// A request that came by message or through the relay. Only a page on screen takes the saved copy,
-// so a forgotten tab in the background can't take it from the app you're looking at.
+// Requests already answered here, so one still kept on the relay isn't asked again.
+let shownNonce = null;
+
+function doneNonces() {
+    try {
+        return JSON.parse(localStorage.getItem('facelock-done') ?? '[]');
+    } catch {
+        return [];
+    }
+}
+
+function markDone(request) {
+    try {
+        localStorage.setItem('facelock-done', JSON.stringify([...doneNonces(), request.nonce].slice(-20)));
+    } catch {
+        // Then it may be offered again until it expires; answering twice does no harm.
+    }
+}
+
+// A request that came by message, through the relay, or saved by the service worker. Only a page
+// on screen takes the saved copy, so a forgotten tab in the background can't take it from the app
+// you're looking at. Expired, answered, or already on screen: nothing to do.
 function receive(request) {
+    if (!request || request.expires * 1000 < Date.now() || doneNonces().includes(request.nonce) ||
+            request.nonce === shownNonce)
+        return;
     if (document.visibilityState === 'visible')
         takePending();
     showApproval(request);
 }
 
 async function showPending() {
-    const request = await takePending();
-    if (request)
-        showApproval(request);
+    receive(await takePending());
 }
 
 // --- Requests for a page that's open --- //
 
-// While the page is on screen, it also listens on the relay, where the computer posts each request
-// too. iOS shows no notification for an app in the foreground and doesn't always pass the push on.
+// The computer also keeps each request on the relay. While the page is on screen it listens
+// there, starting with what was posted in the last two minutes, and checks again every 10
+// seconds in case the connection quietly dropped. So opening the app finds a waiting request
+// whether or not a notification came.
 let listeners = [];
+let pollTimer = null;
 
 function stopListening() {
     listeners.forEach(source => source.close());
     listeners = [];
+    clearInterval(pollTimer);
+    pollTimer = null;
+}
+
+async function receiveRelayMessage(topic, computer, message) {
+    const askTopic = `${topic}-ask`;
+    try {
+        if (message.event !== 'message')
+            return;
+        const request = await unseal(unb64url(computer.key), askTopic, message.message);
+        if (request?.type === 'unlock' && request.topic === topic) {
+            receive(request);
+            return true;
+        }
+    } catch {
+        // Not sealed with this computer's key: someone else's, so ignored.
+    }
+    return false;
+}
+
+async function pollRequests() {
+    for (const [topic, computer] of Object.entries(loadComputers())) {
+        try {
+            const response = await fetch(
+                `${computer.relay.replace(/\/+$/, '')}/${topic}-ask/json?poll=1&since=2m`, {cache: 'no-store'});
+            if (!response.ok)
+                continue;
+            const lines = (await response.text()).split('\n').filter(Boolean);
+            for (const line of lines.reverse()) {  // only the newest request counts
+                if (await receiveRelayMessage(topic, computer, JSON.parse(line)))
+                    break;
+            }
+        } catch {
+            // Offline for a moment; the next check tries again.
+        }
+    }
 }
 
 function listenForRequests() {
     stopListening();
     for (const [topic, computer] of Object.entries(loadComputers())) {
-        const askTopic = `${topic}-ask`;
-        const source = new EventSource(`${computer.relay.replace(/\/+$/, '')}/${askTopic}/sse`);
-        source.onmessage = async event => {
+        const source = new EventSource(`${computer.relay.replace(/\/+$/, '')}/${topic}-ask/sse?since=2m`);
+        source.onmessage = event => {
             try {
-                const message = JSON.parse(event.data);
-                if (message.event !== 'message')
-                    return;
-                const request = await unseal(unb64url(computer.key), askTopic, message.message);
-                if (request?.type !== 'unlock' || request.topic !== topic)
-                    return;
-                receive(request);
+                receiveRelayMessage(topic, computer, JSON.parse(event.data));
             } catch {
-                // Not sealed with this computer's key: someone else's, so ignored.
+                // Not JSON: not from the relay as expected.
             }
         };
         listeners.push(source);
     }
+    pollTimer = setInterval(pollRequests, 10000);
 }
 
 // --- Routing --- //
