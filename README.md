@@ -139,6 +139,11 @@ only sends notifications to pages on the Home Screen (iOS 16.4 or later).
 Unlocking doesn't open your keyring at the first login after boot; that still needs the
 password.
 
+Unlocking is GNOME only, and isn't planned for macOS for now. macOS being an inferior OS makes it
+extremely complicated: no app may draw on or unlock its lock screen, so it would take an
+authorization plugin installed system-wide with an admin password, a change to how the system
+unlocks, and a way to use the camera while locked, with a broken plugin able to lock you out.
+
 ## Behavior worth knowing
 
 - **Allow collaboration:** a switch in the panel menu, also on **Ctrl+Alt+C**, for when someone is
