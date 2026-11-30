@@ -118,8 +118,8 @@ export default class FacelockExtension extends Extension {
     // still stops while locked, just as if it were disabled, so locking can't fire again until
     // you're back. On the lock screen, only the Unlocker runs, and only if Unlock with face is on.
     enable() {
-        console.log(`Facelock: enable, session mode ${Main.sessionMode.currentMode}`);
         this._settings = this.getSettings();
+        this._debug(`enable, session mode ${Main.sessionMode.currentMode}`);
         this._lockedByIntruder = false;
         this._unlocker = null;
         this._user = false;
@@ -128,7 +128,7 @@ export default class FacelockExtension extends Extension {
     }
 
     disable() {
-        console.log(`Facelock: disable, session mode ${Main.sessionMode.currentMode}`);
+        this._debug(`disable, session mode ${Main.sessionMode.currentMode}`);
         Main.sessionMode.disconnectObject(this);
         this._stopUnlocker();
         if (this._user)
@@ -137,8 +137,7 @@ export default class FacelockExtension extends Extension {
     }
 
     _syncSessionMode() {
-        // For finding the lock-screen freeze: what happens at locking, and in what order.
-        console.log(`Facelock: session mode ${Main.sessionMode.currentMode}, locked ${Main.sessionMode.isLocked}, ` +
+        this._debug(`session mode ${Main.sessionMode.currentMode}, locked ${Main.sessionMode.isLocked}, ` +
             `shield active ${Main.screenShield?.active}, user part ${this._user}, unlocker ${Boolean(this._unlocker)}`);
         if (Main.sessionMode.isLocked) {
             if (this._user)
@@ -151,6 +150,12 @@ export default class FacelockExtension extends Extension {
             if (!this._user)
                 this._enterUser();
         }
+    }
+
+    // What happens at locking and unlocking, and in what order, with Debug logging on.
+    _debug(message) {
+        if (this._settings?.get_boolean('debug-logging'))
+            console.log(`Facelock: ${message}`);
     }
 
     _startUnlocker() {
@@ -166,7 +171,10 @@ export default class FacelockExtension extends Extension {
             ...phone && s.get_boolean('unlock-number-match') ? ['--number-match'] : [],
         ];
         try {
-            this._unlocker = new Unlocker(argv, {lockedByIntruder: this._lockedByIntruder});
+            this._unlocker = new Unlocker(argv, {
+                lockedByIntruder: this._lockedByIntruder,
+                debug: message => this._debug(message),
+            });
         } catch (error) {
             console.error(`Facelock: can't set up unlocking: ${error.message}`);
         }

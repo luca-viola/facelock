@@ -97,6 +97,10 @@
       <default>true</default>
       <summary>Restore the minimized windows once the other face has gone</summary>
     </key>
+    <key name="debug-logging" type="b">
+      <default>false</default>
+      <summary>Log each step of locking and unlocking, for finding problems</summary>
+    </key>
     <key name="python-path" type="s">
       <default>''</default>
       <summary>Python interpreter that has insightface installed</summary>

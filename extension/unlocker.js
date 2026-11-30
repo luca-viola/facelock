@@ -24,8 +24,10 @@ const PIN_MAX_LENGTH = 8;
 // option asks the paired phone too. Unlocks if both agree. The password always works as well.
 export class Unlocker {
     // argv is the daemon command for one unlock check.
-    constructor(argv, {lockedByIntruder}) {
+    // debug(message) logs a step, if Debug logging is on.
+    constructor(argv, {lockedByIntruder, debug}) {
         this._argv = argv;
+        this._debug = debug;
         this._attempts = 0;
         this._daemon = null;
         this._result = null;
@@ -49,17 +51,17 @@ export class Unlocker {
             this._say('Locked because someone else was in view. Use your password.');
             return;
         }
-        console.log('Facelock: unlocker created');
+        this._debug('unlocker created');
         this._armTimer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, ARM_DELAY_S, () => {
             this._armTimer = 0;
-            console.log('Facelock: unlocker armed');
+            this._debug('unlocker armed');
             this._arm();
             return GLib.SOURCE_REMOVE;
         });
     }
 
     destroy() {
-        console.log('Facelock: unlocker destroyed');
+        this._debug('unlocker destroyed');
         if (this._armTimer)
             GLib.source_remove(this._armTimer);
         this._armTimer = 0;
@@ -187,7 +189,7 @@ export class Unlocker {
     }
 
     _try() {
-        console.log(`Facelock: activity on the lock screen, attempt ${this._attempts + 1}`);
+        this._debug(`activity on the lock screen, attempt ${this._attempts + 1}`);
         if (this._daemon || this._attempts >= MAX_ATTEMPTS)
             return;
         this._attempts++;

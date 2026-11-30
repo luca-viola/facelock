@@ -875,6 +875,12 @@ export default class FacelockPreferences extends ExtensionPreferences {
         const python = new Adw.EntryRow({title: 'Python with insightface installed'});
         this._settings.bind('python-path', python, 'text', Gio.SettingsBindFlags.DEFAULT);
         group.add(python);
+        const debug = new Adw.SwitchRow({
+            title: 'Debug logging',
+            subtitle: 'Log each step of locking and unlocking to the system journal, for finding problems.',
+        });
+        this._settings.bind('debug-logging', debug, 'active', Gio.SettingsBindFlags.DEFAULT);
+        group.add(debug);
         return group;
     }
 }
