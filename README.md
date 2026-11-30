@@ -115,7 +115,14 @@ the code. On iPhone, add the page to the Home Screen first and open it from ther
 only sends notifications to pages on the Home Screen (iOS 16.4 or later).
 
 - The computer sends each request as a Web Push notification, through Apple's or Google's
-  push service. It needs no server of Facelock's.
+  push service. It needs no server of Facelock's. It also leaves the request, encrypted, on the
+  relay for a minute, so opening the page shows it even if the notification never came.
+- If the phone can't make a passkey, the page offers **Pair without a passkey**. It then signs
+  with a key of its own that the browser won't let be copied out, protected by the phone's
+  screen lock rather than a fingerprint each time, and Settings shows that phone as
+  "without a passkey". On Android, if making a passkey fails with an unknown error, even on
+  other sites, choose another passkey service under **Settings → Passwords, passkeys &
+  accounts**, then choose Google Password Manager again, and pair again.
 - The phone's answer comes back through [ntfy](https://ntfy.sh), a public message service,
   since a web page can't reach your computer directly. It's encrypted with a key only the phone
   and the computer have, and the answer to an unlock isn't stored there. You can run your own
