@@ -14,7 +14,11 @@ const STEPS = {
     look: 'Look at the camera',
     alone: 'Only you should be in view',
     turn: 'Turn your head to one side, then back',
+    pin: 'Type your PIN, then press Enter',
+    checking: 'Checking…',
 };
+
+const PIN_MAX_LENGTH = 8;
 
 // While the screen is locked: when someone wakes it, checks their face once, and with the phone
 // option asks the paired phone too. Unlocks if both agree. The password always works as well.
@@ -34,6 +38,10 @@ export class Unlocker {
         // the lock screen sometimes froze.
         this._text = null;
         this._layer = null;
+        // While the daemon waits for the PIN, a box for it under the message on the main screen.
+        this._askingPin = false;
+        this._pinEntry = null;
+        this._previousFocus = null;
         Main.layoutManager.connectObject('monitors-changed', () => this._say(this._text), this);
 
         if (lockedByIntruder) {
@@ -60,6 +68,7 @@ export class Unlocker {
         this._watchId = 0;
         this._daemon?.stop();
         this._daemon = null;
+        this._stopAskingPin();
         Main.layoutManager.disconnectObject(this);
         this._removeLayer();
     }
@@ -67,6 +76,7 @@ export class Unlocker {
     _removeLayer() {
         this._layer?.destroy();
         this._layer = null;
+        this._pinEntry = null;
     }
 
     // The lock screen's layer stretches its children over the whole desktop, so this layer does,
@@ -78,19 +88,84 @@ export class Unlocker {
                 layout_manager: new Clutter.BinLayout(),
                 x: monitor.x, y: monitor.y, width: monitor.width, height: monitor.height,
             });
-            const label = new St.Label({
-                style: 'font-size: 15pt; color: white; background-color: rgba(0,0,0,0.55); ' +
-                    'padding: 10px 18px; border-radius: 12px; text-align: center;',
+            const column = new St.BoxLayout({
+                orientation: Clutter.Orientation.VERTICAL,
+                style: 'spacing: 12px;',
                 x_align: Clutter.ActorAlign.CENTER,
                 y_align: Clutter.ActorAlign.END,
                 x_expand: true,
                 y_expand: true,
                 margin_bottom: 96,
             });
-            box.add_child(label);
+            const label = new St.Label({
+                style: 'font-size: 15pt; color: white; background-color: rgba(0,0,0,0.55); ' +
+                    'padding: 10px 18px; border-radius: 12px; text-align: center;',
+                x_align: Clutter.ActorAlign.CENTER,
+            });
+            label.text = this._text;
+            column.add_child(label);
+            if (this._askingPin && monitor.index === Main.layoutManager.primaryIndex)
+                column.add_child(this._makePinEntry());
+            box.add_child(column);
             this._layer.add_child(box);
         }
         Main.layoutManager.screenShieldGroup.add_child(this._layer);
+        // Typing goes to the PIN box, rather than to the password field.
+        this._pinEntry?.grab_key_focus();
+    }
+
+    _makePinEntry() {
+        const entry = new St.PasswordEntry({
+            style: 'font-size: 15pt; width: 220px; color: white; background-color: rgba(0,0,0,0.55); ' +
+                'padding: 8px 14px; border-radius: 12px;',
+            hint_text: 'PIN',
+            can_focus: true,
+            reactive: true,
+            x_align: Clutter.ActorAlign.CENTER,
+        });
+        entry.clutter_text.max_length = PIN_MAX_LENGTH;
+        entry.clutter_text.input_purpose = Clutter.InputContentPurpose.PIN;
+        entry.clutter_text.connect('activate', () => this._sendPin(entry.text));
+        entry.clutter_text.connect('key-press-event', (_actor, event) => {
+            if (event.get_key_symbol() !== Clutter.KEY_Escape)
+                return Clutter.EVENT_PROPAGATE;
+            this._sendPin('');
+            return Clutter.EVENT_STOP;
+        });
+        this._pinEntry = entry;
+        return entry;
+    }
+
+    _askPin() {
+        if (!this._askingPin)
+            this._previousFocus = global.stage.get_key_focus();
+        this._askingPin = true;
+        this._say(STEPS.pin);
+    }
+
+    // Gives the keyboard back to whatever had it before, usually the password field.
+    _stopAskingPin() {
+        if (!this._askingPin)
+            return;
+        this._askingPin = false;
+        const previous = this._previousFocus;
+        this._previousFocus = null;
+        try {
+            if (previous?.get_stage())
+                previous.grab_key_focus();
+            else
+                global.stage.set_key_focus(null);
+        } catch {
+            global.stage.set_key_focus(null); // it was destroyed meanwhile
+        }
+    }
+
+    _sendPin(text) {
+        if (!this._askingPin)
+            return;
+        this._stopAskingPin();
+        this._daemon?.send(`pin ${text}`);
+        this._say(STEPS.checking);
     }
 
     // Shows text on every screen, or removes the message with null. Rebuilt each time, which is
@@ -101,8 +176,6 @@ export class Unlocker {
         if (!this._text)
             return;
         this._addLayer();
-        for (const box of this._layer.get_children())
-            box.get_first_child().text = this._text;
     }
 
     // Waits for the next key press, click or mouse movement.
@@ -133,7 +206,9 @@ export class Unlocker {
     _onEvent(message) {
         switch (message.event) {
         case 'unlock_step':
-            if (message.step === 'phone') {
+            if (message.step === 'pin') {
+                this._askPin();
+            } else if (message.step === 'phone') {
                 this._say(message.number === null || message.number === undefined
                     ? 'Approve on your phone'
                     : `Approve on your phone, and pick ${message.number}`);
@@ -152,6 +227,7 @@ export class Unlocker {
 
     _onExit() {
         this._daemon = null;
+        this._stopAskingPin();
         const result = this._result ?? {ok: false, reason: 'Facelock stopped unexpectedly'};
         if (result.ok) {
             this._say(null);

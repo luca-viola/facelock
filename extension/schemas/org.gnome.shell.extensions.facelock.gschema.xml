@@ -113,9 +113,13 @@
       <default>true</default>
       <summary>To unlock, also turn your head to one side and back, which a photo can't do</summary>
     </key>
+    <key name="unlock-pin" type="b">
+      <default>false</default>
+      <summary>To unlock, also type your PIN once your face is recognized</summary>
+    </key>
     <key name="unlock-phone" type="b">
       <default>false</default>
-      <summary>To unlock, also approve with the passkey on your paired phone</summary>
+      <summary>To unlock, also approve with the passkey on one of your paired phones</summary>
     </key>
     <key name="unlock-number-match" type="b">
       <default>true</default>

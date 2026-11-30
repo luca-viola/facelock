@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 import os
+import queue
 import struct
 import sys
 import tempfile
@@ -22,6 +23,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import phone
+import pin
 import relay
 import unlock
 import webpush
@@ -408,6 +410,12 @@ class FakeRelay:
         on_open()
         yield from self.answer(topic)
 
+    def listen_many(self, topics, timeout_s, on_open=lambda: None):
+        on_open()
+        for topic in topics:
+            for text in self.answer(topic):
+                yield topic, text
+
 
 class PairTest(unittest.TestCase):
     def setUp(self):
@@ -433,7 +441,7 @@ class PairTest(unittest.TestCase):
                 mock.patch.object(phone, "push") as push:
             phone.pair("https://ntfy.sh", phone.PAGE_URL, lambda event, **fields: events.append((event, fields)))
         self.assertEqual(events[-1], ("paired", {"device": "iPhone", "kind": "passkey"}))
-        saved = phone.load_phone()
+        saved, = phone.load_phones()
         self.assertEqual(saved["credential"], reply["credential"])
         self.assertEqual(saved["topic"], reply["topic"])
         self.assertEqual(os.stat(phone.phone_path()).st_mode & 0o777, 0o600)
@@ -454,7 +462,19 @@ class PairTest(unittest.TestCase):
         with mock.patch.object(phone, "Relay", lambda _server: FakeRelay(answers)):
             with self.assertRaises(phone.GuardError):
                 phone.pair("https://ntfy.sh", phone.PAGE_URL, lambda event, **fields: events.append((event, fields)))
-        self.assertIsNone(phone.load_phone())
+        self.assertEqual(phone.load_phones(), [])
+
+    def test_reads_a_pairing_saved_before_there_could_be_several(self):
+        old = {**pairing_reply(Authenticator()), "page_url": phone.PAGE_URL}
+        os.makedirs(os.path.dirname(phone.phone_path()))
+        with open(phone.phone_path(), "w") as handle:
+            json.dump(old, handle)
+        self.assertEqual(phone.load_phones(), [old])
+
+    def test_adds_up_to_three_phones(self):
+        phone.save_phones([pairing_reply(Authenticator()) for _ in range(3)])
+        with self.assertRaisesRegex(phone.GuardError, "Forget one"):
+            phone.pair("https://ntfy.sh", phone.PAGE_URL, lambda event, **fields: None)
 
 
 class ApproveTest(unittest.TestCase):
@@ -480,7 +500,7 @@ class ApproveTest(unittest.TestCase):
                 yield relay.seal(webpush.unb64url(self.phone["key"]), topic, answer)
 
         with mock.patch.object(phone, "Relay", lambda _server: FakeRelay(answers)):
-            return phone.approve(self.phone, number_match, lambda event, **fields: events.append((event, fields)))
+            return phone.approve([self.phone], number_match, lambda event, **fields: events.append((event, fields)))
 
     def signed(self, request, pick):
         challenge = phone.challenge_for(webpush.unb64url(request["nonce"]), pick)
@@ -510,8 +530,8 @@ class ApproveTest(unittest.TestCase):
             return relays[-1]
 
         with mock.patch.object(phone, "Relay", make):
-            phone.approve(self.phone, True, lambda event, **fields: None, timeout_s=1)
-        (topic, text, keep), = relays[0].published
+            phone.approve([self.phone], True, lambda event, **fields: None, timeout_s=1)
+        (topic, text, keep), = [message for fake in relays for message in fake.published]
         self.assertEqual(topic, self.phone["topic"] + "-ask")
         self.assertTrue(keep)
         request = relay.unseal(webpush.unb64url(self.phone["key"]), topic, text)
@@ -532,6 +552,113 @@ class ApproveTest(unittest.TestCase):
 
     def test_silence(self):
         self.assertEqual(self.approve(lambda _request, _shown: None), "The phone didn't answer")
+
+
+class SeveralPhonesTest(unittest.TestCase):
+    def setUp(self):
+        self.authenticators = [Authenticator(), Authenticator()]
+        self.phones = []
+        for authenticator in self.authenticators:
+            reply = pairing_reply(authenticator)
+            self.phones.append({**authenticator.phone(), "subscription": reply["subscription"],
+                                "vapid": reply["vapid"], "topic": reply["topic"], "key": reply["key"],
+                                "relay": "https://ntfy.sh"})
+        self.pushed = []
+        patcher = mock.patch.object(phone, "push", lambda target, payload: self.pushed.append((target, payload)))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def approve(self, answers_by_phone):
+        """answers_by_phone[i](request) gives phone i's answer, or None to stay silent."""
+        relays = []
+
+        def answers(topic):
+            index = next(i for i, p in enumerate(self.phones) if p["topic"] == topic)
+            request = next(payload for target, payload in self.pushed if target is self.phones[index])
+            answer = answers_by_phone[index](request)
+            if answer is not None:
+                yield relay.seal(webpush.unb64url(self.phones[index]["key"]), topic, answer)
+
+        def make(_server):
+            relays.append(FakeRelay(answers))
+            return relays[-1]
+
+        with mock.patch.object(phone, "Relay", make):
+            reason = phone.approve(self.phones, False, lambda event, **fields: None)
+        self.published = [message for fake in relays for message in fake.published]
+        return reason
+
+    def signed(self, index, request):
+        challenge = phone.challenge_for(webpush.unb64url(request["nonce"]), None)
+        return {"nonce": request["nonce"], "pick": None, **self.authenticators[index].sign(challenge)}
+
+    def test_every_phone_is_asked_and_the_second_can_approve(self):
+        self.assertIsNone(self.approve([lambda request: None, lambda request: self.signed(1, request)]))
+        self.assertEqual([target["topic"] for target, _ in self.pushed], [p["topic"] for p in self.phones])
+
+    def test_the_other_phones_are_told_it_is_done(self):
+        self.approve([lambda request: None, lambda request: self.signed(1, request)])
+        for paired in self.phones:
+            ask_topic = phone.asking_topic(paired["topic"])
+            messages = [relay.unseal(webpush.unb64url(paired["key"]), topic, text)
+                        for topic, text, _keep in self.published if topic == ask_topic]
+            self.assertEqual([message["type"] for message in messages], ["unlock", "done"])
+
+    def test_not_me_on_any_phone_declines(self):
+        self.assertEqual(self.approve([lambda request: {"nonce": request["nonce"], "deny": True},
+                                       lambda request: self.signed(1, request)]),
+                         "Declined on the phone")
+
+    def test_one_phone_cannot_sign_for_another(self):
+        self.assertEqual(self.approve([lambda request: self.signed(1, request), lambda request: None]),
+                         "The phone's answer didn't check out")
+
+    def test_silence_from_all(self):
+        self.assertEqual(self.approve([lambda request: None, lambda request: None]), "No phone answered")
+
+
+class PinTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        patcher = mock.patch.dict(os.environ, {"XDG_DATA_HOME": self.home.name})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_only_the_right_pin_matches(self):
+        pin.set_pin("2468")
+        self.assertTrue(pin.check_pin("2468"))
+        self.assertFalse(pin.check_pin("2469"))
+        self.assertFalse(pin.check_pin(""))
+
+    def test_only_a_hash_is_kept_and_only_for_the_user(self):
+        pin.set_pin("13579")
+        with open(pin.pin_path()) as handle:
+            self.assertNotIn("13579", handle.read())
+        self.assertEqual(os.stat(pin.pin_path()).st_mode & 0o777, 0o600)
+
+    def test_a_pin_is_4_to_8_digits(self):
+        for bad in ("123", "123456789", "12a4", " 1234"):
+            with self.assertRaises(ValueError):
+                pin.set_pin(bad)
+        self.assertFalse(pin.has_pin())
+        self.assertFalse(pin.check_pin("1234"))
+
+    def ask(self, *lines, timeout_s=1):
+        sent = queue.Queue()
+        for line in lines:
+            sent.put(line)
+        events = []
+        return pin.ask_pin(sent, lambda event, **fields: events.append((event, fields)), timeout_s), events
+
+    def test_asking_on_the_lock_screen(self):
+        pin.set_pin("2468")
+        reason, events = self.ask("track", "pin 2468")
+        self.assertIsNone(reason)
+        self.assertEqual(events[0], ("unlock_step", {"step": "pin"}))
+        self.assertEqual(self.ask("pin 1111")[0], "Wrong PIN")
+        self.assertEqual(self.ask("pin")[0], "No PIN was entered")
+        self.assertEqual(self.ask(timeout_s=0.05)[0], "No PIN was entered")
 
 
 if __name__ == "__main__":

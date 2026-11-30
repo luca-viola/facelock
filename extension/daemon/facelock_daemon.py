@@ -11,9 +11,11 @@ can't outlive the shell and leave the camera on. Modes:
   --enroll SRC     validate an image and store it as the reference face
   --capture        stream preview frames until "snap" arrives on stdin
   --prepare        download the models if needed and warm them up
-  --unlock         check once whether the face in view may unlock the screen, and with
-                   --phone, ask the paired phone to approve; reports "unlock"
+  --unlock         check once whether the face in view may unlock the screen, with --pin
+                   ask for the PIN, and with --phone ask the paired phones to approve;
+                   reports "unlock"
   --pair           show a code for the phone page, and save the phone that pairs with it
+  --set-pin        save the PIN given on stdin, for --unlock --pin
 """
 
 import os
@@ -78,20 +80,27 @@ def run_monitor(args, emit):
 
 
 def run_unlock(args, emit):
+    import queue
+
     import phone
+    import pin
     from backends import onnx_sessions
 
-    watch_stdin()
+    lines = queue.Queue()  # the PIN, when the lock screen sends it
+    watch_stdin(lines.put)
     # Gentle on the processor, since GNOME draws the lock screen meanwhile and stalled on
     # Asahi Linux while the model loaded at full speed.
     os.nice(10)
     onnx_sessions.CPU_THREADS = min(2, onnx_sessions.CPU_THREADS)
-    paired = None
+    phones = []
     if args.phone:
-        paired = phone.load_phone()
-        if paired is None:
+        phones = phone.load_phones()
+        if not phones:
             emit("unlock", ok=False, reason="No phone is paired")
             return
+    if args.pin and not pin.has_pin():
+        emit("unlock", ok=False, reason="No PIN is set")
+        return
     if not os.path.exists(args.reference):
         raise GuardError("no_reference", "No reference image has been set", retryable=False)
     backend = load(args, emit)
@@ -102,8 +111,10 @@ def run_unlock(args, emit):
                             UnlockSettings(match_threshold(args), args.min_face_px, args.liveness), emit)
     finally:
         camera.close()
-    if reason is None and paired is not None:
-        reason = phone.approve(paired, args.number_match, emit)
+    if reason is None and args.pin:
+        reason = pin.ask_pin(lines, emit)
+    if reason is None and phones:
+        reason = phone.approve(phones, args.number_match, emit)
     emit("unlock", ok=reason is None, reason=reason)
 
 
@@ -112,6 +123,17 @@ def run_pair(args, emit):
 
     watch_stdin()
     phone.pair(args.relay, args.page_url, emit)
+
+
+def run_set_pin(emit):
+    """Saves the PIN read from stdin, so it never shows in the process list."""
+    import pin
+
+    try:
+        pin.set_pin(sys.stdin.readline().strip())
+    except ValueError as error:
+        raise GuardError("pin", str(error), retryable=False) from error
+    emit("pin_set")
 
 
 def run_enroll(args, emit):
@@ -140,7 +162,9 @@ def parse_args(argv=None):
     parser.add_argument("--prepare", action="store_true")
     parser.add_argument("--unlock", action="store_true")
     parser.add_argument("--liveness", action="store_true", help="with --unlock, ask for a head turn")
-    parser.add_argument("--phone", action="store_true", help="with --unlock, ask the paired phone too")
+    parser.add_argument("--pin", action="store_true", help="with --unlock, ask for the PIN on the lock screen")
+    parser.add_argument("--set-pin", action="store_true", help="save the PIN given on stdin")
+    parser.add_argument("--phone", action="store_true", help="with --unlock, ask the paired phones too")
     parser.add_argument("--number-match", action="store_true",
                         help="with --phone, pick the number on the screen on the phone")
     parser.add_argument("--pair", action="store_true")
@@ -182,6 +206,8 @@ def main():
             run_unlock(args, emit)
         elif args.pair:
             run_pair(args, emit)
+        elif args.set_pin:
+            run_set_pin(emit)
         else:
             run_monitor(args, emit)
     except GuardError as error:

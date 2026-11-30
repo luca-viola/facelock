@@ -7,7 +7,7 @@ A GNOME Shell extension that watches the camera with InsightFace `buffalo_l`.
   workspace, run a command, notify, or show giant eyes), and can also minimize the
   apps you pick.
 
-It can also unlock the screen with your face, optionally with a head-turn check and an
+It can also unlock the screen with your face, optionally with a head-turn check, a PIN and an
 approval on your phone; see [Unlocking](#unlocking). Watching is a convenience guard, not
 authentication: it has no liveness check, so a photo of you passes as you. Your normal
 unlock password stays the real security.
@@ -89,18 +89,22 @@ else in view. It gives up after 15 seconds; you get three tries per lock, then o
 password. The password always works too. It doesn't try after a lock caused by another face,
 and not in the first 5 seconds after locking, so the key press that locked doesn't unlock.
 
-Two options make it safer, and you can combine them:
+Three options make it safer, and you can combine them in any way. They're asked in this order:
 
 - **Simple liveness detection** (on by default): you turn your head to one side and back. How far
   the nose sits from the middle of the eyes changes when a real head turns, but not when a
   photo is tilted. This stops a printed or on-screen photo, not a video of you.
+- **Ask for a PIN:** once your face is recognized, a box appears on the lock screen for a PIN
+  of 4 to 8 digits. A wrong PIN uses up one of the three tries. Only a salted scrypt hash of
+  it is kept, in `~/.local/share/facelock/pin.json`, readable only by you. Turning it on asks
+  you to set the PIN first.
 - **Use passkey on phone:** after your face is recognized, your phone asks you to approve with
   Face ID or a fingerprint. The phone signs a single-use challenge with a passkey, and
   Facelock checks the signature against the key it saved when pairing. **Also pick a number on
   the phone** shows a number on the lock screen to pick on the phone, so you can't approve by
   habit, and a wrong pick can't produce a valid signature.
 
-With neither, a photo of you unlocks the screen, and Settings says so.
+With none of them, a photo of you unlocks the screen, and Settings says so.
 
 ### The phone
 
@@ -119,8 +123,10 @@ only sends notifications to pages on the Home Screen (iOS 16.4 or later).
 - There's no proximity check: you could approve from another room. Facelock has already seen
   only you at the screen by then, and the number check stops approving a request you didn't
   start.
+- You can pair up to three phones. Each request goes to all of them, the first approval
+  unlocks, and **Not me** on any of them declines. The others then drop the request.
 - What the computer keeps is in `~/.local/share/facelock/phone.json`, readable only by you.
-  **Forget** deletes it. On the phone, **Forget** on the page drops the computer; remove the
+  **Forget** next to a phone removes it. On the phone, **Forget** on the page drops the computer; remove the
   passkey "Facelock: *computer*" from the phone's passwords too.
 
 Unlocking doesn't open your keyring at the first login after boot; that still needs the

@@ -1,21 +1,24 @@
-"""Pairing a phone, and asking it to approve an unlock with its passkey.
+"""Pairing phones, up to three, and asking them to approve an unlock with a passkey.
 
 The phone runs a web page (web/ in this repository, published on GitHub Pages). Pairing:
 this computer shows a one-time code; the page derives a topic and a key from it, creates a
 passkey, subscribes to Web Push, and sends all that back on the topic, sealed with the key.
 
-Unlocking: this computer pushes a challenge to the phone. You approve on the phone, which signs
-the challenge with the passkey, and the page posts the signature back through the relay. Only
-the signature over this computer's own single-use challenge is accepted.
+Unlocking: this computer pushes a challenge to every paired phone. You approve on one, which
+signs the challenge with its passkey, and the page posts the signature back through the relay.
+Only a paired phone's signature over this computer's own single-use challenge is accepted. The
+first answer decides, and "Not me" on any phone declines.
 """
 
 import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import socket
+import threading
 import time
 
 from errors import GuardError
@@ -31,6 +34,7 @@ CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0, 1, I or O, which loo
 CODE_LENGTH = 12  # 60 bits
 PAIR_TIMEOUT_S = 600
 APPROVE_TIMEOUT_S = 60
+MAX_PHONES = 3
 
 # What the phone signs with. A passkey asks for Face ID or a fingerprint each time. Where the
 # phone can't make one, the page makes its own key, which Chrome won't let be copied out, and
@@ -106,9 +110,12 @@ def check_pairing_reply(reply):
 
 
 def pair(relay_server, page_url, emit, timeout_s=PAIR_TIMEOUT_S):
-    """Shows a code, then waits for a phone to pair with it and saves what it sent."""
+    """Shows a code, then waits for a phone to pair with it and adds it to the paired ones."""
     import segno
 
+    if len(load_phones()) >= MAX_PHONES:
+        raise GuardError("phone", f"{MAX_PHONES} phones are paired already. Forget one first.",
+                         retryable=False)
     code = new_code()
     topic, key = derive_pairing(code)
     name = computer_name()
@@ -143,8 +150,7 @@ def pair(relay_server, page_url, emit, timeout_s=PAIR_TIMEOUT_S):
                 "device": str(reply.get("device", ""))[:80],
                 "paired_at": int(time.time()),
             }
-            private_dir(os.path.dirname(phone_path()))
-            write_private(phone_path(), json.dumps(phone, indent=2).encode())
+            save_phones([*load_phones(), phone][-MAX_PHONES:])
             push(phone, {"v": 1, "type": "paired", "name": name})
             emit("paired", device=phone["device"], kind=phone["kind"])
             return
@@ -156,15 +162,24 @@ def pair(relay_server, page_url, emit, timeout_s=PAIR_TIMEOUT_S):
     raise GuardError("pair_timeout", "No phone answered. Start pairing again.", retryable=False)
 
 
-def load_phone():
+def load_phones():
+    """The paired phones, oldest first. A file from before there could be several has one."""
     try:
         with open(phone_path()) as handle:
-            return json.load(handle)
+            saved = json.load(handle)
     except FileNotFoundError:
-        return None
+        return []
     except (OSError, ValueError) as error:
-        raise GuardError("phone", f"Can't read the phone pairing: {error}. Pair the phone again.",
+        raise GuardError("phone", f"Can't read the phone pairings: {error}. Pair the phones again.",
                          retryable=False) from error
+    if isinstance(saved, dict) and "credential" in saved:
+        return [saved]
+    return list(saved.get("phones", [])) if isinstance(saved, dict) else []
+
+
+def save_phones(phones):
+    private_dir(os.path.dirname(phone_path()))
+    write_private(phone_path(), json.dumps({"phones": phones}, indent=2).encode())
 
 
 def push(phone, payload):
@@ -271,42 +286,110 @@ def asking_topic(topic):
     return f"{topic}-ask"
 
 
-def approve(phone, number_match, emit, timeout_s=APPROVE_TIMEOUT_S):
-    """Asks the phone to approve. Returns None if it did, or why not as a short sentence."""
+def _listen_all(phones, timeout_s, on_open, events):
+    """Listens for every phone's answers, on each relay server they use, all at once.
+
+    Puts ("answer", topic, text), ("error", error) and, once per server, ("end",) on events.
+    on_open runs once all are listening. Returns how many servers there are.
+    """
+    servers = {}
+    for phone in phones:
+        servers.setdefault(phone.get("relay", DEFAULT_SERVER), []).append(phone["topic"])
+    opened = []
+    lock = threading.Lock()
+
+    def opened_one():
+        with lock:
+            opened.append(True)
+            if len(opened) == len(servers):
+                on_open()
+
+    def listen(server, topics):
+        try:
+            for topic, text in Relay(server).listen_many(topics, timeout_s, on_open=opened_one):
+                events.put(("answer", topic, text))
+        except Exception as error:  # the relay, mostly
+            events.put(("error", error))
+        events.put(("end",))
+
+    for server, topics in servers.items():
+        threading.Thread(target=listen, args=(server, topics), daemon=True).start()
+    return len(servers)
+
+
+def approve(phones, number_match, emit, timeout_s=APPROVE_TIMEOUT_S):
+    """Asks the phones to approve. Returns None if one did, or why not as a short sentence."""
     nonce = os.urandom(32)
     shown, numbers = number_choices() if number_match else (None, None)
     challenge = challenge_for(nonce, shown)
-    payload = {"v": 1, "type": "unlock", "topic": phone["topic"], "nonce": b64url(nonce),
-               "numbers": numbers, "name": computer_name(), "expires": int(time.time() + timeout_s)}
-    key = unb64url(phone["key"])
-    relay = Relay(phone.get("relay", DEFAULT_SERVER))
+    by_topic = {phone["topic"]: phone for phone in phones}
+    name = computer_name()
+    expires = int(time.time() + timeout_s)
 
-    def ask():
-        push(phone, payload)
+    def request(phone):
+        return {"v": 1, "type": "unlock", "topic": phone["topic"], "nonce": b64url(nonce),
+                "numbers": numbers, "name": name, "expires": expires}
+
+    def tell_pages(phone, message):
         # Also on the relay, kept there, so the page finds it when opened even if the
         # notification never came or opened the wrong thing. Sealed, and expires in a minute.
         ask_topic = asking_topic(phone["topic"])
         try:
-            relay.publish(ask_topic, seal(key, ask_topic, payload))
+            Relay(phone.get("relay", DEFAULT_SERVER)).publish(
+                ask_topic, seal(unb64url(phone["key"]), ask_topic, message))
         except Exception as error:
-            log.info("Couldn't post the request for an open page: %s", error)
+            log.info("Couldn't post to the page through the relay: %s", error)
+
+    failures = []
+    events = queue.Queue()
+
+    def ask():
+        for phone in phones:
+            try:
+                push(phone, request(phone))
+            except GuardError as error:
+                log.warning("Couldn't notify %s: %s", phone.get("device") or "a phone", error)
+                failures.append(str(error))
+            tell_pages(phone, request(phone))
+        if len(failures) == len(phones):
+            events.put(("fail", failures[0]))
         emit("unlock_step", step="phone", number=shown)
 
-    try:
-        for text in relay.listen(phone["topic"], timeout_s, on_open=ask):
-            answer = unseal(key, phone["topic"], text)
-            if not answer or answer.get("nonce") != payload["nonce"]:
-                continue  # not for this request, or not from the phone
+    def decide(reason):
+        # The other phones can drop the request now.
+        for phone in phones:
+            tell_pages(phone, {"v": 1, "type": "done", "topic": phone["topic"], "nonce": b64url(nonce)})
+        return reason
+
+    listeners = _listen_all(phones, timeout_s, ask, events)
+    deadline = time.monotonic() + timeout_s
+    errors = []
+    ended = 0
+    while ended < listeners:
+        try:
+            event = events.get(timeout=max(0.1, deadline - time.monotonic() + 5))
+        except queue.Empty:
+            break
+        if event[0] == "end":
+            ended += 1
+        elif event[0] == "error":
+            log.warning("Phone approval failed: %s", event[1])
+            errors.append(event[1])
+        elif event[0] == "fail":
+            return event[1]
+        else:
+            _kind, topic, text = event
+            phone = by_topic.get(topic)
+            answer = unseal(unb64url(phone["key"]), topic, text) if phone else None
+            if not answer or answer.get("nonce") != b64url(nonce):
+                continue  # not for this request, or not from a paired phone
             if answer.get("deny"):
-                return "Declined on the phone"
+                return decide("Declined on the phone")
             if number_match and answer.get("pick") != shown:
-                return "That wasn't the number on the screen"
+                return decide("That wasn't the number on the screen")
             if verify_answer(phone, answer, challenge):
-                return None
-            return "The phone's answer didn't check out"
-    except GuardError as error:
-        return str(error)
-    except Exception as error:  # the relay, mostly
-        log.warning("Phone approval failed: %s", error)
+                return decide(None)
+            return decide("The phone's answer didn't check out")
+    if errors and len(errors) == listeners:
         return "Couldn't reach the relay"
-    return "The phone didn't answer"
+    return "No phone answered" if len(phones) > 1 else "The phone didn't answer"

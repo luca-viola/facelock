@@ -161,6 +161,7 @@ export default class FacelockExtension extends Extension {
         const argv = [
             ...this._commonArgv(), '--unlock',
             ...s.get_boolean('unlock-liveness') ? ['--liveness'] : [],
+            ...s.get_boolean('unlock-pin') ? ['--pin'] : [],
             ...phone ? ['--phone'] : [],
             ...phone && s.get_boolean('unlock-number-match') ? ['--number-match'] : [],
         ];

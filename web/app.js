@@ -386,7 +386,7 @@ function showHome() {
 
 // --- Diagnostics: which page version this is, and whether the phone can keep a passkey. --- //
 
-const PAGE_VERSION = 13;
+const PAGE_VERSION = 14;
 
 async function diagnose() {
     let platform = 'unknown';
@@ -451,6 +451,16 @@ function receive(request) {
     showApproval(request);
 }
 
+// Another phone answered, or the computer gave up: nothing left to do here.
+function answeredElsewhere(request) {
+    const answeredHere = doneNonces().includes(request.nonce);
+    markDone(request);
+    if (request.nonce === shownNonce && !answeredHere) {
+        showHome();
+        status('Answered on another phone.');
+    }
+}
+
 async function showPending() {
     receive(await takePending());
 }
@@ -477,7 +487,13 @@ async function receiveRelayMessage(topic, computer, message) {
         if (message.event !== 'message')
             return;
         const request = await unseal(unb64url(computer.key), askTopic, message.message);
-        if (request?.type === 'unlock' && request.topic === topic) {
+        if (request?.topic !== topic)
+            return false;
+        if (request.type === 'done') {
+            answeredElsewhere(request);
+            return true;
+        }
+        if (request.type === 'unlock') {
             receive(request);
             return true;
         }

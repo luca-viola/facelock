@@ -7,6 +7,8 @@ import Gtk from 'gi://Gtk';
 
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 
+const MAX_PHONES = 3; // as in daemon/phone.py
+
 const ACTIONS = [
     ['lock', 'Lock the screen'],
     ['workspace', 'Switch workspace'],
@@ -267,19 +269,33 @@ export default class FacelockPreferences extends ExtensionPreferences {
     }
 
     /// --- UNLOCKING --- ///
-    _phonePath() {
-        return GLib.build_filenamev([GLib.get_user_data_dir(), 'facelock', 'phone.json']);
+    _facelockFile(name) {
+        return GLib.build_filenamev([GLib.get_user_data_dir(), 'facelock', name]);
     }
 
-    // The paired phone's name and when it was paired, or null.
-    _pairedPhone() {
+    // The paired phones as saved, oldest first. A file from before there could be several has one.
+    _loadPhones() {
         try {
-            const [, bytes] = GLib.file_get_contents(this._phonePath());
-            const phone = JSON.parse(new TextDecoder().decode(bytes));
-            return {device: phone.device || 'Phone', pairedAt: new Date(phone.paired_at * 1000)};
+            const [, bytes] = GLib.file_get_contents(this._facelockFile('phone.json'));
+            const saved = JSON.parse(new TextDecoder().decode(bytes));
+            return saved.credential ? [saved] : saved.phones ?? [];
         } catch {
-            return null;
+            return [];
         }
+    }
+
+    _savePhones(phones) {
+        const file = Gio.File.new_for_path(this._facelockFile('phone.json'));
+        if (phones.length === 0) {
+            file.delete(null);
+            return;
+        }
+        file.replace_contents(new TextEncoder().encode(JSON.stringify({phones}, null, 2)), null, false,
+            Gio.FileCreateFlags.PRIVATE | Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+    }
+
+    _hasPin() {
+        return GLib.file_test(this._facelockFile('pin.json'), GLib.FileTest.EXISTS);
     }
 
     _buildUnlockGroup(window) {
@@ -294,7 +310,7 @@ export default class FacelockPreferences extends ExtensionPreferences {
 
         const warning = new Adw.ActionRow({
             title: 'A photo of you can unlock the screen',
-            subtitle: 'Turn on liveness detection or the phone below for more safety.',
+            subtitle: 'Turn on liveness detection, a PIN or a phone below for more safety.',
             css_classes: ['warning'],
         });
         warning.add_prefix(new Gtk.Image({icon_name: 'dialog-warning-symbolic'}));
@@ -307,19 +323,27 @@ export default class FacelockPreferences extends ExtensionPreferences {
         this._settings.bind('unlock-liveness', liveness, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(liveness);
 
+        const pin = new Adw.SwitchRow({
+            title: 'Ask for a PIN',
+            subtitle: 'Once your face is recognized, type a PIN of 4 to 8 digits on the lock screen.',
+        });
+        this._settings.bind('unlock-pin', pin, 'active', Gio.SettingsBindFlags.DEFAULT);
+        const pinButton = new Gtk.Button({valign: Gtk.Align.CENTER});
+        pin.add_suffix(pinButton);
+        group.add(pin);
+
         const phone = new Adw.SwitchRow({
             title: 'Use passkey on phone',
-            subtitle: 'Approve each unlock on your phone, with Face ID or a fingerprint.',
+            subtitle: 'Approve each unlock on one of your phones, with Face ID or a fingerprint.',
         });
         this._settings.bind('unlock-phone', phone, 'active', Gio.SettingsBindFlags.DEFAULT);
         group.add(phone);
 
-        const pairing = new Adw.ActionRow();
+        const phones = new Adw.ExpanderRow({expanded: true});
         const pairButton = new Gtk.Button({label: 'Pair Phone', valign: Gtk.Align.CENTER});
-        const forgetButton = new Gtk.Button({label: 'Forget', valign: Gtk.Align.CENTER, css_classes: ['destructive-action']});
-        pairing.add_suffix(forgetButton);
-        pairing.add_suffix(pairButton);
-        group.add(pairing);
+        phones.add_suffix(pairButton);
+        group.add(phones);
+        let phoneRows = [];
 
         const number = new Adw.SwitchRow({
             title: 'Also pick a number on the phone',
@@ -335,26 +359,128 @@ export default class FacelockPreferences extends ExtensionPreferences {
         const refresh = () => {
             const on = this._settings.get_boolean('unlock-with-face');
             const usePhone = this._settings.get_boolean('unlock-phone');
-            const paired = this._pairedPhone();
-            warning.visible = on && !usePhone && !this._settings.get_boolean('unlock-liveness');
-            liveness.visible = phone.visible = on;
-            pairing.visible = number.visible = relay.visible = on && usePhone;
-            pairing.title = paired ? `Paired with ${paired.device}` : 'No phone paired';
-            pairing.subtitle = paired
-                ? `Since ${paired.pairedAt.toLocaleDateString()}`
-                : 'Unlocking needs a paired phone while this is on.';
-            pairButton.label = paired ? 'Pair Again' : 'Pair Phone';
-            forgetButton.visible = paired !== null;
+            const usePin = this._settings.get_boolean('unlock-pin');
+            warning.visible = on && !usePhone && !usePin && !this._settings.get_boolean('unlock-liveness');
+            liveness.visible = pin.visible = phone.visible = on;
+            phones.visible = number.visible = relay.visible = on && usePhone;
+            pinButton.visible = usePin;
+            pinButton.label = this._hasPin() ? 'Change PIN…' : 'Set PIN…';
+
+            phoneRows.forEach(row => phones.remove(row));
+            phoneRows = [];
+            const paired = this._loadPhones();
+            phones.title = 'Paired phones';
+            phones.subtitle = paired.length === 0
+                ? 'Unlocking needs a paired phone while this is on.'
+                : `${paired.length} of ${MAX_PHONES}. Any of them can approve, or decline.`;
+            pairButton.label = paired.length === 0 ? 'Pair Phone' : 'Pair Another';
+            pairButton.sensitive = paired.length < MAX_PHONES;
+            for (const saved of paired) {
+                const since = new Date(saved.paired_at * 1000).toLocaleDateString();
+                const row = new Adw.ActionRow({
+                    title: GLib.markup_escape_text(saved.device || 'Phone', -1),
+                    subtitle: saved.kind === 'device' ? `Since ${since}, without a passkey` : `Since ${since}`,
+                });
+                const forget = new Gtk.Button({
+                    label: 'Forget', valign: Gtk.Align.CENTER, css_classes: ['destructive-action'],
+                });
+                forget.connect('clicked', () => {
+                    try {
+                        this._savePhones(this._loadPhones().filter(other => other.topic !== saved.topic));
+                    } catch (error) {
+                        console.error(`Facelock: can't forget the phone: ${error.message}`);
+                    }
+                    refresh();
+                });
+                row.add_suffix(forget);
+                phones.add_row(row);
+                phoneRows.push(row);
+            }
         };
-        for (const key of ['unlock-with-face', 'unlock-phone', 'unlock-liveness'])
+        for (const key of ['unlock-with-face', 'unlock-phone', 'unlock-liveness', 'unlock-pin'])
             this._settings.connect(`changed::${key}`, refresh);
-        pairButton.connect('clicked', () => this._openPairDialog(window, refresh));
-        forgetButton.connect('clicked', () => {
-            GLib.unlink(this._phonePath());
-            refresh();
+        // Turning the PIN on without one set asks for it first, and stays off if that's cancelled.
+        this._settings.connect('changed::unlock-pin', () => {
+            if (this._settings.get_boolean('unlock-pin') && !this._hasPin()) {
+                this._openPinDialog(window, saved => {
+                    if (!saved)
+                        this._settings.set_boolean('unlock-pin', false);
+                    refresh();
+                });
+            }
         });
+        pinButton.connect('clicked', () => this._openPinDialog(window, refresh));
+        pairButton.connect('clicked', () => this._openPairDialog(window, refresh));
         refresh();
         return group;
+    }
+
+    _openPinDialog(window, onDone) {
+        const first = new Adw.PasswordEntryRow({title: 'New PIN, 4 to 8 digits', input_purpose: Gtk.InputPurpose.PIN});
+        const again = new Adw.PasswordEntryRow({title: 'The same PIN again', input_purpose: Gtk.InputPurpose.PIN});
+        const list = new Gtk.ListBox({css_classes: ['boxed-list'], selection_mode: Gtk.SelectionMode.NONE});
+        list.append(first);
+        list.append(again);
+        const message = new Gtk.Label({
+            label: 'Only a scrambled form of the PIN is kept, so it can be checked but not read back.',
+            wrap: true,
+            xalign: 0,
+            css_classes: ['dim-label'],
+        });
+        const box = new Gtk.Box({
+            orientation: Gtk.Orientation.VERTICAL, spacing: 12,
+            margin_top: 12, margin_bottom: 18, margin_start: 18, margin_end: 18,
+        });
+        box.append(list);
+        box.append(message);
+        const save = new Gtk.Button({label: 'Save', css_classes: ['suggested-action'], sensitive: false});
+        const header = new Adw.HeaderBar();
+        header.pack_end(save);
+        const toolbar = new Adw.ToolbarView({content: box});
+        toolbar.add_top_bar(header);
+        const dialog = new Adw.Dialog({title: this._hasPin() ? 'Change PIN' : 'Set PIN', child: toolbar, content_width: 380});
+
+        const valid = () => /^[0-9]{4,8}$/.test(first.text) && first.text === again.text;
+        for (const row of [first, again])
+            row.connect('changed', () => (save.sensitive = valid()));
+        again.connect('entry-activated', () => {
+            if (save.sensitive)
+                save.emit('clicked');
+        });
+
+        let saved = false;
+        save.connect('clicked', () => {
+            save.sensitive = false;
+            let failure = null;
+            try {
+                const process = runDaemon([...this._daemonBase(), '--set-pin'],
+                    event => {
+                        if (event.event === 'pin_set') {
+                            saved = true;
+                            dialog.close();
+                        } else if (event.event === 'error') {
+                            failure = event.message;
+                        }
+                    },
+                    // The exit can be seen before the last line is read, so this waits a moment.
+                    () => GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+                        if (!saved) {
+                            message.label = failure ?? 'The PIN couldn\'t be saved.';
+                            save.sensitive = valid();
+                        }
+                        return GLib.SOURCE_REMOVE;
+                    }));
+                // On stdin, so the PIN never shows in the list of running programs.
+                const stdin = process.get_stdin_pipe();
+                stdin.write_bytes(new GLib.Bytes(new TextEncoder().encode(`${first.text}\n`)), null);
+                stdin.close(null);
+            } catch (error) {
+                message.label = `Can't start the daemon: ${error.message}`;
+                save.sensitive = valid();
+            }
+        });
+        dialog.connect('closed', () => onDone(saved));
+        dialog.present(window);
     }
 
     _openPairDialog(window, onDone) {

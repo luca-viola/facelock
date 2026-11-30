@@ -80,7 +80,14 @@ class Relay:
         on_open runs once the server is listening, so a reply to something sent from it can't
         be missed.
         """
+        for _topic, text in self.listen_many([topic], timeout_s, on_open):
+            yield text
+
+    def listen_many(self, topics, timeout_s, on_open=lambda: None):
+        """Like listen(), on several topics over one connection. Yields (topic, text)."""
         import requests
+
+        topic = ",".join(topics)
 
         deadline = time.monotonic() + timeout_s
         # The server only sends a keepalive every 45 seconds or so, so a read can't be relied on
@@ -107,7 +114,7 @@ class Relay:
                     if message.get("event") == "open":
                         on_open()
                     elif message.get("event") == "message":
-                        yield message.get("message", "")
+                        yield message.get("topic", topics[0]), message.get("message", "")
             except (requests.exceptions.RequestException, AttributeError, ValueError) as error:
                 # Closing the connection mid-read surfaces as one of these.
                 if time.monotonic() < deadline - 1:
