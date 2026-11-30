@@ -7,7 +7,6 @@ import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
-import * as MessageTray from 'resource:///org/gnome/shell/ui/messageTray.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
@@ -20,10 +19,6 @@ const RESTART_DEBOUNCE_MS = 800; // Sliders change settings many times per secon
 const BACKOFF_MIN_S = 2;
 const BACKOFF_MAX_S = 60;
 const ENROLL_TIMEOUT_S = 180; // Monitoring must come back even if preferences crashes.
-// The lock screen takes under a second to slide in and fade. What changes at locking waits until
-// it's up, rather than running inside GNOME's own locking, where the screen sometimes froze.
-const LOCK_SETTLE_MS = 1500;
-const LOCK_CHECK_MS = 3000;
 
 const RESTART_KEYS = [
     'camera-device', 'interval-ms', 'model', 'use-gpu', 'match-thresholds', 'detection-threshold',
@@ -128,8 +123,6 @@ export default class FacelockExtension extends Extension {
         this._lockedByIntruder = false;
         this._unlocker = null;
         this._user = false;
-        this._lockTimer = 0;
-        this._lockCheckTimer = 0;
         Main.sessionMode.connectObject('updated', () => this._syncSessionMode(), this);
         this._syncSessionMode();
     }
@@ -137,8 +130,6 @@ export default class FacelockExtension extends Extension {
     disable() {
         console.log(`Facelock: disable, session mode ${Main.sessionMode.currentMode}`);
         Main.sessionMode.disconnectObject(this);
-        this._clearTimer('_lockTimer');
-        this._clearTimer('_lockCheckTimer');
         this._stopUnlocker();
         if (this._user)
             this._leaveUser();
@@ -150,62 +141,15 @@ export default class FacelockExtension extends Extension {
         console.log(`Facelock: session mode ${Main.sessionMode.currentMode}, locked ${Main.sessionMode.isLocked}, ` +
             `shield active ${Main.screenShield?.active}, user part ${this._user}, unlocker ${Boolean(this._unlocker)}`);
         if (Main.sessionMode.isLocked) {
-            if (!this._lockTimer) {
-                this._lockTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LOCK_SETTLE_MS, () => {
-                    this._lockTimer = 0;
-                    this._onLocked();
-                    return GLib.SOURCE_REMOVE;
-                });
-            }
-            if (!this._lockCheckTimer) {
-                this._lockCheckTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, LOCK_CHECK_MS, () => {
-                    this._lockCheckTimer = 0;
-                    this._checkLockScreen();
-                    return GLib.SOURCE_REMOVE;
-                });
-            }
+            if (this._user)
+                this._leaveUser();
+            if (!this._unlocker && this._settings.get_boolean('unlock-with-face'))
+                this._startUnlocker();
         } else {
-            this._clearTimer('_lockTimer');
-            this._clearTimer('_lockCheckTimer');
             this._stopUnlocker();
             this._lockedByIntruder = false;
             if (!this._user)
                 this._enterUser();
-        }
-    }
-
-    _onLocked() {
-        if (!Main.sessionMode.isLocked)
-            return;
-        if (this._user)
-            this._leaveUser();
-        if (!this._unlocker && this._settings.get_boolean('unlock-with-face'))
-            this._startUnlocker();
-    }
-
-    // GNOME sometimes stops drawing while the lock screen slides in: the last picture stays up,
-    // the cursor smears, and the screens never turn off. If it's still sliding in after 3 seconds,
-    // this finishes it without the animation, which turns the screens off as usual, so moving
-    // the mouse wakes them up working. It uses GNOME's internals, so it checks they're there.
-    _checkLockScreen() {
-        const shield = Main.screenShield;
-        if (!shield || !Main.sessionMode.isLocked)
-            return;
-        const state = shield._lockScreenState;
-        console.log(`Facelock: lock screen after ${LOCK_CHECK_MS} ms: state ${state}, active ${shield.active}`);
-        if (state !== MessageTray.State.SHOWING || typeof shield._lockScreenShown !== 'function')
-            return;
-        console.warn('Facelock: the lock screen got stuck sliding in; finishing it without the animation');
-        try {
-            const group = shield._lockDialogGroup;
-            if (group) {
-                group.remove_all_transitions();
-                group.translation_y = 0;
-                group.opacity = 255;
-            }
-            shield._lockScreenShown({fadeToBlack: true, animateFade: false});
-        } catch (error) {
-            console.error(`Facelock: couldn't finish the lock screen: ${error.message}`);
         }
     }
 
@@ -468,9 +412,6 @@ export default class FacelockExtension extends Extension {
     }
 
     _onTrigger({kind, others}) {
-        // Watching goes on for a moment after locking, until the lock screen is up.
-        if (Main.sessionMode.isLocked)
-            return;
         try {
             if (kind === 'absent') {
                 this._lockedByIntruder = false;

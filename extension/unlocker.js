@@ -155,7 +155,10 @@ export class Unlocker {
         const result = this._result ?? {ok: false, reason: 'Facelock stopped unexpectedly'};
         if (result.ok) {
             this._say(null);
-            Main.screenShield.deactivate(true);
+            // Without the animation, as GNOME's own password unlock does. With it, GNOME's two
+            // slide-away animations cancel each other, the lock screen stays marked as half
+            // hidden, and the next lock never shows: the screen freezes on the last picture.
+            Main.screenShield.deactivate(false);
         } else {
             this._fail(result.reason);
         }
